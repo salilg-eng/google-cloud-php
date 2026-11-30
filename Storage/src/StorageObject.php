@@ -1283,6 +1283,10 @@ class StorageObject
      */
     public function beginSignedUploadSession(array $options = [])
     {
+        if (!isset($options['contentType'])) {
+            $options['contentType'] = 'application/octet-stream';
+        }
+
         $expires = new \DateTimeImmutable('+1 minute');
         $startUri = $this->signedUploadUrl($expires, $options);
 
@@ -1291,8 +1295,22 @@ class StorageObject
             'origin'
         ], $options);
 
-        if (!isset($uploaderOptions['origin'])) {
+        $headers = isset($options['headers']) && is_array($options['headers'])
+            ? $this->normalizeSignedHeaders($options['headers'])
+            : [];
+
+        if (array_key_exists('origin', $headers)) {
+            unset($uploaderOptions['origin']);
+        } elseif (!isset($uploaderOptions['origin'])) {
             $uploaderOptions['origin'] = '*';
+        }
+
+        if (isset($options['contentMd5']) && $options['contentMd5'] !== '') {
+            unset($headers['content-md5']);
+            $headers['Content-MD5'] = $options['contentMd5'];
+        }
+        if (!empty($headers)) {
+            $uploaderOptions['headers'] = $headers;
         }
 
         $uploader = new SignedUrlUploader($this->connection->requestWrapper(), '', $startUri, $uploaderOptions);
@@ -1478,5 +1496,26 @@ class StorageObject
             'sourceGeneration' => $this->identity['generation'],
             'userProject' => $this->identity['userProject'],
         ]) + $this->formatEncryptionHeaders($options + $this->encryptionData);
+    }
+
+    /**
+     * Normalizes signed header names and values to match SigningHelper::normalizeHeaders().
+     *
+     * @param array $headers
+     * @return array
+     */
+    private function normalizeSignedHeaders(array $headers): array
+    {
+        $normalized = [];
+        foreach ($headers as $name => $value) {
+            $name = strtolower(trim((string) $name));
+            $values = is_array($value) ? $value : [$value];
+            $normalized[$name] = implode(', ', array_map(static function ($headerValue): string {
+                $headerValue = str_replace(PHP_EOL, '', trim((string) $headerValue));
+                return (string) preg_replace('/[\s]+/', ' ', $headerValue);
+            }, $values));
+        }
+
+        return $normalized;
     }
 }
