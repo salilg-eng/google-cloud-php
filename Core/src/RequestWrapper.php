@@ -210,12 +210,25 @@ class RequestWrapper
      *           determining how long to wait between attempts to retry. Function
      *           signature should match: `function (int $attempt) : int`.
      *     @type array $restOptions HTTP client specific configuration options.
+     *     @type bool $shouldSignRequest Whether to enable request signing for
+     *           this request. Setting to `false` disables signing (and omits
+     *           default `x-goog-api-client` and universe-domain checks) for
+     *           this request. Setting to `true` does not re-enable signing when
+     *           the wrapper was configured with `shouldSignRequest => false` or
+     *           `AnonymousCredentials`. **Defaults to** `true`.
+     *     @type bool $allowRedirects Whether to allow HTTP redirects for this
+     *           request. Setting to `false` disables redirect following for
+     *           this request (overriding `restOptions['allow_redirects']`);
+     *           `true` defers to `restOptions`. **Defaults to** `true`.
      * }
      * @return ResponseInterface
+     * @throws \InvalidArgumentException
      * @throws ServiceException
      */
     public function send(RequestInterface $request, array $options = [])
     {
+        $this->validateRequestOptions($options);
+
         $retryOptions = $this->getRetryOptions($options);
         $backoff = new ExponentialBackoff(
             $retryOptions['retries'],
@@ -262,8 +275,19 @@ class RequestWrapper
      *           determining how long to wait between attempts to retry. Function
      *           signature should match: `function (int $attempt) : int`.
      *     @type array $restOptions HTTP client specific configuration options.
+     *     @type bool $shouldSignRequest Whether to enable request signing for
+     *           this request. Setting to `false` disables signing (and omits
+     *           default `x-goog-api-client` and universe-domain checks) for
+     *           this request. Setting to `true` does not re-enable signing when
+     *           the wrapper was configured with `shouldSignRequest => false` or
+     *           `AnonymousCredentials`. **Defaults to** `true`.
+     *     @type bool $allowRedirects Whether to allow HTTP redirects for this
+     *           request. Setting to `false` disables redirect following for
+     *           this request (overriding `restOptions['allow_redirects']`);
+     *           `true` defers to `restOptions`. **Defaults to** `true`.
      * }
      * @return PromiseInterface<ResponseInterface>
+     * @throws \InvalidArgumentException
      * @throws ServiceException
      * @experimental The experimental flag means that while we believe this method
      *      or class is ready for use, it may change before release in backwards-
@@ -272,6 +296,8 @@ class RequestWrapper
      */
     public function sendAsync(RequestInterface $request, array $options = [])
     {
+        $this->validateRequestOptions($options);
+
         // Unfortunately, the current ExponentialBackoff implementation doesn't
         // play nicely with promises.
         $retryAttempt = 0;
@@ -304,6 +330,24 @@ class RequestWrapper
     }
 
     /**
+     * Validates per-request boolean options.
+     *
+     * @param array $options
+     * @return void
+     * @throws \InvalidArgumentException
+     */
+    private function validateRequestOptions(array $options): void
+    {
+        if (isset($options['shouldSignRequest']) && !is_bool($options['shouldSignRequest'])) {
+            throw new \InvalidArgumentException('$options.shouldSignRequest must be a boolean.');
+        }
+
+        if (isset($options['allowRedirects']) && !is_bool($options['allowRedirects'])) {
+            throw new \InvalidArgumentException('$options.allowRedirects must be a boolean.');
+        }
+    }
+
+    /**
      * Applies headers to the request.
      *
      * @param RequestInterface $request A PSR-7 request.
@@ -312,27 +356,39 @@ class RequestWrapper
      */
     private function applyHeaders(RequestInterface $request, array $options = [])
     {
-        $headers = [
-            'User-Agent' => 'gcloud-php/' . $this->componentVersion,
-            Retry::RETRY_HEADER_KEY => sprintf(
+        $signThisRequest = $options['shouldSignRequest'] ?? true;
+        $headers = [];
+        if ($signThisRequest || !$request->hasHeader('User-Agent')) {
+            $headers['User-Agent'] = 'gcloud-php/' . $this->componentVersion;
+        }
+
+        // Omit unsolicited x-goog-* headers on explicitly unsigned per-request
+        // calls (e.g. GCS V2 signed URLs include all x-goog-* headers in the
+        // canonical extension headers of StringToSign).
+        if ($signThisRequest || !empty($options['retryHeaders'])) {
+            $headers[Retry::RETRY_HEADER_KEY] = sprintf(
                 'gl-php/%s gccl/%s',
                 PHP_VERSION,
                 $this->componentVersion
-            ),
-        ];
-
-        if (isset($options['retryHeaders'])) {
-            $headers[Retry::RETRY_HEADER_KEY] = sprintf(
-                '%s %s',
-                $headers[Retry::RETRY_HEADER_KEY],
-                implode(' ', $options['retryHeaders'])
             );
-            unset($options['retryHeaders']);
+
+            if (!empty($options['retryHeaders'])) {
+                $headers[Retry::RETRY_HEADER_KEY] = sprintf(
+                    '%s %s',
+                    $headers[Retry::RETRY_HEADER_KEY],
+                    implode(' ', $options['retryHeaders'])
+                );
+                unset($options['retryHeaders']);
+            }
         }
 
-        $request = Utils::modifyRequest($request, ['set_headers' => $headers]);
+        if (!empty($headers)) {
+            $request = Utils::modifyRequest($request, ['set_headers' => $headers]);
+        }
 
-        if ($this->shouldSignRequest) {
+        $shouldSignRequest = $this->shouldSignRequest && $signThisRequest;
+
+        if ($shouldSignRequest) {
             $quotaProject = $this->quotaProject;
 
             if ($this->accessToken) {
@@ -354,8 +410,12 @@ class RequestWrapper
             if ($quotaProject) {
                 $request = $request->withHeader('X-Goog-User-Project', $quotaProject);
             }
-        } else {
-            // If we are not signing the request, check the universe domain against "googleapis.com"
+        } elseif (!$this->shouldSignRequest && $signThisRequest) {
+            // If signing is disabled at the wrapper level (e.g. API key or
+            // AnonymousCredentials), check the universe domain against
+            // "googleapis.com". Explicitly unsigned per-request calls (such as
+            // SignedUrlUploader) skip this check because they do not use the
+            // wrapper's credentials.
             $this->checkUniverseDomain(null);
         }
 
@@ -475,6 +535,10 @@ class RequestWrapper
 
         if ($timeout && !array_key_exists('timeout', $restOptions)) {
             $restOptions['timeout'] = $timeout;
+        }
+
+        if (($options['allowRedirects'] ?? true) === false) {
+            $restOptions['allow_redirects'] = false;
         }
 
         return $restOptions;
